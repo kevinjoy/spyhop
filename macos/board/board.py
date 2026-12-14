@@ -3054,8 +3054,6 @@ def serve():
             return self.send(200, 'Moved'.encode())
         if not info:
             return self.send(404, 'Unknown session'.encode())
-        if omp_header(info.get('log') or ''):
-            return self.send(409, 'OMP sessions can be grouped, but cannot be moved between workspaces yet.'.encode())
         if is_copilot_log(info.get('log') or ''):
             return self.send(409, 'Copilot sessions can be grouped, but cannot be moved between workspaces yet.'.encode())
         if info['handle'].startswith('proc_'):
@@ -3065,18 +3063,28 @@ def serve():
         if req.get('wid') == info['wid']:
             return self.send(409, 'Already in that workspace'.encode())
         log = info.get('log') or ''
-        sid = re.search(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$', log)
+        kind = 'codex' if is_codex_log(log) else 'omp' if omp_header(log) else 'claude'
+        if kind == 'omp':  # OMP 기록 이름은 「시각_세션번호.jsonl」이라 번호는 기록 머리에서 읽는다
+            sid = omp_header(log).get('id')
+        else:
+            sid = re.search(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$', log)
+            sid = sid.group(1) if sid else None
         if not sid:
             return self.send(409, 'Transcript not found, cannot resume'.encode())
-        is_codex = is_codex_log(log)
-        if not is_codex:  # 창과 세션은 제목이 아니라 프로그램으로 확인한다: 이 대화를 돌리는 claude 가 바로 이 창(ORCA_PANE_KEY)에 있어야 옮긴다
-            owner = [a for a in agent_procs().values() if a.get('kind') == 'claude' and a.get('log') == log]
+        owner = []
+        if kind != 'codex':  # 창과 세션은 제목이 아니라 프로그램으로 확인한다: 이 대화를 돌리는 claude·omp 가 바로 이 창(ORCA_PANE_KEY)에 있어야 옮긴다
+            owner = [a for a in agent_procs().values() if a.get('kind') == kind and a.get('log') == log]
             if owner and info.get('pane') and not any(a.get('orca_pane_key') == info['pane'] for a in owner):
                 return self.send(409, 'This card is not linked to its pane yet. Try again in a few seconds.'.encode())
         # 세션이 실제로 일하는 폴더 (이미 한 번 다른 폴더 칸으로 옮겼으면 창이 속한 폴더와 다르다)
         home = session_cwd(log) or info['cwd'] or os.path.expanduser('~')
-        resume = '%s %s' % ('codex resume' if is_codex else 'claude --resume', sid.group(1))
-        if not is_codex and model_of(log).startswith('DeepSeek'):
+        # OMP 는 기록 파일 경로로 이어 연다(번호 앞자리 찾기는 지금 폴더의 기록만 볼 수 있다).
+        # 오르카의 「에이전트 실행」으로 띄운 OMP 는 오르카 상태 확장을 --extension 으로 받는다. 새 창 셸에는 그걸 붙여 주는
+        # 환경 변수가 없어서, 원래 프로그램이 받은 --extension 을 그대로 옮겨 붙인다(셸 함수가 한 번 더 붙이지 않게 command)
+        resume = {'codex': 'codex resume ' + sid,
+                  'omp': ' '.join(['command omp'] + ['--extension ' + shlex.quote(x) for x in omp_extensions(owner)]
+                                  + ['--resume', shlex.quote(log)])}.get(kind, 'claude --resume ' + sid)
+        if kind == 'claude' and model_of(log).startswith('DeepSeek'):
             # DeepSeek 를 클로드 코드로 감싸 쓰는 세션(cs)은 같은 설정으로 다시 연다. 키는 그때 키체인에서 읽는다(명령에 안 남김)
             resume = ("env -u ANTHROPIC_API_KEY ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic "
                       "ANTHROPIC_AUTH_TOKEN=\"$(security find-generic-password -s deepseek-api -w)\" "
@@ -3085,7 +3093,8 @@ def serve():
                       "CLAUDE_CODE_SUBAGENT_MODEL=deepseek-flash CLAUDE_CODE_AUTO_COMPACT_WINDOW=786432 ") + resume
         # 옮겨도 AI 는 원래 폴더에서 계속 일한다 (칸마다 폴더가 다른 사람: 대화가 보던 파일이 원래 폴더에 있다)
         # 새 창은 원래 세션 프로그램이 끝날 때까지 기다렸다가 이어서 연다 → 같은 대화가 두 곳에서 동시에 돌지 않는다
-        pid = claude_pid(sid.group(1)) if not is_codex else None
+        running = {'claude': lambda: claude_pid(sid), 'omp': lambda: omp_pid(log)}.get(kind, lambda: None)
+        pid = running()
         go = 'cd %s && %s' % (shlex.quote(home), resume)
         if pid:  # 원래 프로그램이 30초 안에 안 끝나면 이어 열지 않는다 (같은 대화를 두 곳에서 돌리지 않게)
             cmd = ('n=0; while kill -0 %d 2>/dev/null && [ $n -lt 100 ]; do sleep 0.3; n=$((n+1)); done; '
@@ -3157,7 +3166,7 @@ def serve():
             return self.send(500, ('Opened a new pane but could not close the old one. Close it yourself, '
                                    'then the new pane continues the session.').encode())
         if newh and newkey:
-            threading.Thread(target=rescue_resume, args=(newh, newkey, go, sid.group(1)), daemon=True).start()
+            threading.Thread(target=rescue_resume, args=(newh, newkey, go, running), daemon=True).start()
         name = dest.get('displayName') or os.path.basename(dest.get('path') or '')
         msg = 'Moved to %s' % name
         if not target and newh:  # 아직 화면에 안 띄운 워크스페이스에 새 탭으로 열었으면, 안 보이니 그 창을 띄워 준다
@@ -3177,9 +3186,13 @@ def serve():
 
 
 def session_cwd(log):
-    """그 대화가 실제로 일하는 폴더. Codex 는 기록 첫 줄, 클로드는 기록 안의 마지막 "cwd"."""
+    """그 대화가 실제로 일하는 폴더. Codex 는 기록 첫 줄, OMP 는 떠 있는 프로그램 폴더·기록 머리, 클로드는 기록 안의 마지막 "cwd"."""
     if is_codex_log(log):
         return codex_cwd(log)
+    head = omp_header(log)
+    if head:  # OMP: 떠 있으면 확장이 적어 둔 프로그램 폴더, 아니면 기록 머리의 폴더
+        live = next((d['cwd'] for d in omp_sessions().values() if d.get('log') == log and d.get('cwd')), None)
+        return live or head.get('cwd')
     sid = os.path.basename(log)[:-6]
     for f in glob.glob(os.path.expanduser('~/.claude/sessions/*.json')):  # 떠 있는 세션이면 그 프로그램의 실제 폴더가 가장 정확하다
         try:
@@ -3199,7 +3212,7 @@ def session_cwd(log):
         return None
 
 
-def rescue_resume(handle, key, go, sid, wait=20):
+def rescue_resume(handle, key, go, running, wait=20):
     """옮긴 새 창에서 이어 열기가 안 됐으면 한 번 더 보낸다.
     오르카는 셸이 준비됐다는 표시를 1.5초만 기다리고 명령을 쳐 넣는다. 그 사이 셸 시작 파일이 질문을 띄우면
     명령 앞부분이 그 답으로 먹힌다. 키 하나짜리 질문은 명령 앞 빈칸이 막고, 줄 단위 질문 같은 나머지는 여기서 다시 보낸다."""
@@ -3208,7 +3221,7 @@ def rescue_resume(handle, key, go, sid, wait=20):
         time.sleep(1)
         if any(a.get('orca_pane_key') == key for a in agent_procs().values()):
             return
-    if claude_pid(sid):  # 이미 다른 곳에서 돌고 있으면 두 번 열지 않는다
+    if running():  # 이미 다른 곳에서 돌고 있으면 두 번 열지 않는다
         return
     def send(*args):
         subprocess.run([orca_bin(), 'terminal', 'send', '--terminal', handle, *args, '--json'], capture_output=True, text=True, timeout=15)
@@ -3232,6 +3245,23 @@ def claude_pid(session_id):
         except (OSError, ValueError, KeyError):
             continue
     return None
+
+
+def omp_extensions(procs):
+    """원래 OMP 프로그램이 실행 인자로 받은 --extension 경로들 (오르카 상태 확장 등)."""
+    pids = [str(a['pid']) for a in procs if a.get('kind') == 'omp']
+    if not pids:
+        return []
+    try:
+        args = subprocess.run(['ps', '-o', 'args=', '-p', pids[0]], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [x for x in re.findall(r'(?:^|\s)--extension(?:=|\s+)(\S+)', args) if os.path.isfile(x)]
+
+
+def omp_pid(log):
+    """이 기록을 지금 돌리고 있는 OMP 프로그램 번호 (시작 시각까지 맞는 것만)."""
+    return next((pid for pid, a in agent_procs().items() if a.get('kind') == 'omp' and a.get('log') == log), None)
 
 
 def read_pidfile(pidfile=None):
