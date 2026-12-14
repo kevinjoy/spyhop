@@ -2131,7 +2131,11 @@ TAB_NAMES = {'outputs': 'Outputs', 'todo': 'TODO', 'background': 'Background', '
 def tab_order():
     """상세 창 탭 순서. 끌어서 바꾼 순서를 카드마다가 아니라 전체에 한 번만 저장한다."""
     v = load_config().get('tab_order')
-    return list(v) if isinstance(v, list) and sorted(v) == sorted(TAB_KEYS) else list(TAB_KEYS)
+    return list(v) if good_tab_order(v) else list(TAB_KEYS)
+
+
+def good_tab_order(v):
+    return isinstance(v, list) and all(isinstance(x, str) for x in v) and sorted(v) == sorted(TAB_KEYS)
 
 
 def render_tabs(panes):
@@ -2140,7 +2144,7 @@ def render_tabs(panes):
     shown = [k for k in order if panes.get(k, (0, ''))[1]]
     if not shown:
         return ''
-    bar = ''.join('<button type="button" class="dtb%s" draggable="true" data-k="%s" onclick="dtab(this)">%s%s</button>'
+    bar = ''.join('<button type="button" class="dtb%s" data-k="%s" onclick="dtab(this)">%s%s</button>'
                   % (' on' if i == 0 else '', k, TAB_NAMES[k], ' <small>%d</small>' % panes[k][0] if panes[k][0] else '')
                   for i, k in enumerate(shown))
     body = ''.join('<div class="dpane%s" data-k="%s">%s</div>' % (' on' if i == 0 else '', k, panes[k][1]) for i, k in enumerate(shown))
@@ -2155,6 +2159,448 @@ def render_reply(reply, dg):
     ask = '<p class="ask"><b>You asked</b> %s</p>' % escape(dg['ask'][:200]) if dg.get('ask') else ''
     full = '<details class="raw"><summary>Full reply</summary><div class="md">%s</div></details>' % md(raw) if raw else ''
     return '%s<div class="replybox"><p>%s</p>%s</div>' % (ask, reply or escape(raw[:200]), full)
+
+
+# ---------- 상세 창: 산출물(Outputs)·백그라운드(Background)·어드바이저 ----------
+# 산출물: 세션이 만든·고친 파일, 사람에게 열어 준 파일·주소, 보낸 슬랙 메시지, 만든 PR.
+# 대화 기록을 처음 한 번 끝까지 읽고, 그 뒤로는 늘어난 부분만 읽는다(기록이 수십 MB 라 매번 다 읽지 않는다).
+TEMP_DIRS = ('/tmp/', '/private/tmp/', '/var/folders/', '/private/var/folders/')  # 여기 쓴 파일은 작업용이라 열어 준 것만 산출물로 친다
+VIEW_EXT = {'.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.md'}  # 기본 앱으로 열어도 되는 것(실행되지 않는 것)만
+OUT_KEEP = 30
+PR_URL = re.compile(r'https://github\.com/[\w.-]+/[\w.-]+/pull/\d+')
+GH_PR_CREATE = re.compile(r'(?:^|[;&|\n(]|&&)\s*(?:\w+=(?:\$\([^)]*\)|"[^"]*"|\S+)\s+)*gh\s+pr\s+create\b')  # 명령으로 실제 부른 것만(grep 'gh pr create' 같은 글자는 제외)
+_OUTS = {}
+
+
+def _flat(content):
+    """도구 결과(글자 또는 [{type:text,text}] 목록)를 글자 하나로."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return '\n'.join(c.get('text') or '' for c in content if isinstance(c, dict) and isinstance(c.get('text'), str))
+    return ''
+
+
+def opened_by(cmd):
+    """셸 명령에서 open 으로 사람에게 열어 준 파일·주소만 뽑는다. 변수·와일드카드가 낀 경로는 풀 수 없어 버린다."""
+    import shlex
+    out = []
+    for seg in re.split(r'&&|\|\||[;\n|]', cmd or ''):
+        if 'open' not in seg:
+            continue
+        try:
+            tok = shlex.split(seg)
+        except ValueError:
+            continue
+        if not tok or tok[0] not in ('open', '/usr/bin/open'):
+            continue
+        skip = False
+        for a in tok[1:]:
+            if skip:
+                skip = False
+                continue
+            if a in ('-a', '-b', '-s', '--env', '--stdin', '--stdout', '--stderr'):
+                skip = True
+            elif a == '--args':
+                break
+            elif a.startswith('-'):
+                continue
+            elif re.match(r'https?://\S+$', a):
+                out.append(('link', a))
+            elif (a.startswith('/') or a.startswith('~/')) and not re.search(r'[$*?`]', a):
+                out.append(('file', os.path.normpath(os.path.expanduser(a))))
+    return out
+
+
+def _pr_title(cmd):
+    m = re.search(r'--title[ =](?:"((?:[^"\\]|\\.)*)"|\'([^\']*)\'|(\S+))', cmd or '')
+    return (m.group(1) or m.group(2) or m.group(3) or '') if m else ''
+
+
+class _Outs:
+    """대화 기록 하나에서 찾은 산출물. 기록이 늘어난 만큼만 이어 읽는다."""
+
+    def __init__(self):
+        self.files, self.links, self.pend, self.off, self.ino = {}, {}, {}, 0, None
+        self.side = {}  # 곁 파일(OMP changes.jsonl)의 읽은 위치
+
+    def file(self, path, ts, how):
+        if not isinstance(path, str) or not path.startswith('/'):
+            return
+        path = os.path.normpath(path)
+        f = self.files.setdefault(path, {'t': 0, 'n': 0, 'open': False})
+        f['t'] = max(f['t'], ts or 0)
+        if how == 'open':
+            f['open'] = True
+        else:
+            f['n'] += 1
+
+    def link(self, url, ts, kind, name='', desc=''):
+        if not url or not re.match(r'https?://', url):
+            return
+        old = self.links.get(url) or {}
+        self.links[url] = {'t': max(ts or 0, old.get('t') or 0), 'kind': kind, 'name': name or old.get('name') or '', 'desc': desc or old.get('desc') or ''}
+
+    def shell(self, cid, cmd, ts, result=None):
+        for kind, x in opened_by(cmd):
+            (self.file(x, ts, 'open') if kind == 'file' else self.link(x, ts, 'link'))
+        if GH_PR_CREATE.search(cmd or ''):
+            if result is None:
+                self.wait(cid, ('pr', _pr_title(cmd)))
+            else:
+                self.done(('pr', _pr_title(cmd)), result, ts)
+
+    def wait(self, cid, what):
+        if cid:
+            self.pend[cid] = what
+            while len(self.pend) > 50:
+                self.pend.pop(next(iter(self.pend)))
+
+    def done(self, what, text, ts):
+        kind, info = what
+        if kind == 'pr':
+            urls = [l.strip() for l in (text or '').splitlines() if PR_URL.fullmatch(l.strip())]  # gh 가 혼자 한 줄로 찍은 주소만(출력 속 다른 PR 주소는 아니다)
+            if urls:
+                u = urls[-1].split('/')  # gh pr create 는 마지막 줄에 새 PR 주소를 적는다
+                self.link(urls[-1], ts, 'pr', info, '%s/%s #%s' % (u[3], u[4], u[6]))
+        elif kind == 'slack':
+            m = re.search(r'"message_link"\s*:\s*"([^"]+)"', text or '')
+            if m:
+                first = next((l.strip(' *_#>`') for l in (info or '').splitlines() if l.strip(' *_#>`')), '')
+                self.link(m.group(1).replace('\\/', '/'), ts, 'slack', first[:90] or 'Slack message', 'Slack')
+
+
+def _scan_lines(path, o, side_key=None):
+    """늘어난 부분의 완성된 줄만 돌려준다. 파일이 바뀌었으면(inode·크기 줄어듦) 처음부터 다시 읽는다."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    off, ino = (o.side.get(side_key) or (0, None)) if side_key else (o.off, o.ino)
+    if ino is not None and (ino != st.st_ino or st.st_size < off):
+        if side_key:
+            o.side[side_key] = (0, None)
+            off = 0
+        else:
+            return None  # 본 기록이 바뀌었다: 전부 다시
+    if st.st_size == off:
+        return []
+    with open(path, 'rb') as f:
+        f.seek(off)
+        chunk = f.read(st.st_size - off)
+    end = chunk.rfind(b'\n')
+    if end < 0:
+        return []
+    if side_key:
+        o.side[side_key] = (off + end + 1, st.st_ino)
+    else:
+        o.off, o.ino = off + end + 1, st.st_ino
+    return chunk[:end].split(b'\n')
+
+
+def _read_claude(o, lines):
+    for line in lines:
+        use = b'"tool_use"' in line and any(k in line for k in (b'"Write"', b'"Edit"', b'"MultiEdit"', b'"NotebookEdit"', b'"Bash"', b'slack_send_message'))
+        res = o.pend and b'"tool_result"' in line and any(k.encode() in line for k in o.pend)
+        if not (use or res):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        m, ts = d.get('message'), iso_ts(d.get('timestamp'))
+        if not isinstance(m, dict) or not isinstance(m.get('content'), list):
+            continue
+        for c in m['content']:
+            if not isinstance(c, dict):
+                continue
+            inp = c.get('input') if isinstance(c.get('input'), dict) else {}
+            if c.get('type') == 'tool_use':
+                name = c.get('name') or ''
+                if name in ('Write', 'Edit', 'MultiEdit'):
+                    o.file(inp.get('file_path'), ts, 'write')
+                elif name == 'NotebookEdit':
+                    o.file(inp.get('notebook_path'), ts, 'write')
+                elif name == 'Bash':
+                    o.shell(c.get('id'), inp.get('command'), ts)
+                elif name.endswith('slack_send_message'):
+                    o.wait(c.get('id'), ('slack', inp.get('message') or inp.get('text') or ''))
+            elif c.get('type') == 'tool_result' and c.get('tool_use_id') in o.pend:
+                o.done(o.pend.pop(c['tool_use_id']), _flat(c.get('content')), ts)
+
+
+def _read_codex(o, lines):
+    for line in lines:
+        if b'"item_completed"' not in line or not any(k in line for k in (b'"FileChange"', b'"CommandExecution"', b'"McpToolCall"')):
+            continue
+        if b'"CommandExecution"' in line and not (b'open' in line or b'gh pr create' in line):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        it, ts = ((d.get('payload') or {}).get('item') or {}), iso_ts(d.get('timestamp'))
+        if it.get('type') == 'FileChange':
+            for path, ch in (it.get('changes') or {}).items():
+                if isinstance(ch, dict) and ch.get('type') != 'delete':
+                    o.file(ch.get('move_path') or path, ts, 'write')
+        elif it.get('type') == 'CommandExecution':
+            cmd = it.get('command')
+            if isinstance(cmd, list):
+                cmd = cmd[-1] if len(cmd) >= 3 and cmd[1] in ('-lc', '-c') else ' '.join(map(str, cmd))
+            o.shell(None, cmd if isinstance(cmd, str) else '', ts, it.get('aggregated_output') or '')
+        elif it.get('type') == 'McpToolCall' and str(it.get('tool') or '').endswith('slack_send_message'):
+            args = it.get('arguments') if isinstance(it.get('arguments'), dict) else {}
+            o.done(('slack', args.get('message') or args.get('text') or ''), _flat((it.get('result') or {}).get('content')), ts)
+
+
+def _read_omp(o, lines):
+    for line in lines:
+        use = b'"toolCall"' in line and (b'"bash"' in line or b'slack_send_message' in line)
+        res = o.pend and b'"toolResult"' in line and any(k.encode() in line for k in o.pend)
+        if not (use or res):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        m, ts = d.get('message') or {}, iso_ts(d.get('timestamp'))
+        if not isinstance(m, dict):
+            continue
+        if m.get('role') == 'assistant' and isinstance(m.get('content'), list):
+            for c in m['content']:
+                if not isinstance(c, dict) or c.get('type') != 'toolCall':
+                    continue
+                args = c.get('arguments')
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        args = {}
+                args = args if isinstance(args, dict) else {}
+                name = c.get('name') or ''
+                if name == 'bash':
+                    o.shell(c.get('id'), args.get('command'), ts)
+                elif name.endswith('slack_send_message'):
+                    o.wait(c.get('id'), ('slack', args.get('message') or args.get('text') or ''))
+        elif m.get('role') == 'toolResult' and m.get('toolCallId') in o.pend:
+            o.done(o.pend.pop(m['toolCallId']), _flat(m.get('content')), ts)
+
+
+def _read_omp_changes(o, lines):
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get('type') == 'change':
+            o.file(d.get('path'), (d.get('at') or 0) / 1000, 'write')
+
+
+def short_ago(ts):
+    sec = max(0, int(time.time() - (ts or 0)))
+    return 'now' if sec < 60 else '%dm' % (sec // 60) if sec < 3600 else '%dh' % (sec // 3600) if sec < 86400 else '%dd' % (sec // 86400)
+
+
+def outputs_of(log):
+    """이 세션의 산출물을 최근 것부터. 파일은 지금 남아 있는 것만, 임시 폴더 파일은 사람에게 열어 준 것만."""
+    if not log:
+        return []
+    o = _OUTS.get(log)
+    if o is None:
+        o = _OUTS[log] = _Outs()
+    omp = bool(omp_header(log))
+    reader = _read_omp if omp else _read_codex if is_codex_log(log) else _read_claude if not is_copilot_log(log) else None
+    if reader is None:
+        return []
+    lines = _scan_lines(log, o)
+    if lines is None:  # 기록 파일이 바뀌었다: 처음부터
+        o = _OUTS[log] = _Outs()
+        lines = _scan_lines(log, o) or []
+    reader(o, lines)
+    if omp:
+        _read_omp_changes(o, _scan_lines(os.path.join(log[:-6], 'changes.jsonl'), o, 'changes') or [])
+    rows, home = [], os.path.expanduser('~')
+    for path, f in o.files.items():
+        if path.startswith(TEMP_DIRS) and not f['open']:
+            continue
+        d = os.path.dirname(path).replace(home, '~', 1)
+        rows.append({'kind': 'file', 'target': path, 'name': os.path.basename(path), 't': f['t'],
+                     'desc': d if len(d) <= 34 else '…/' + '/'.join(d.split('/')[-2:]),  # 긴 폴더는 끝 두 칸만(같은 이름 파일끼리 구분되게)
+                     'how': 'opened' if f['open'] and not f['n'] else 'edited %d×' % f['n'] if f['n'] > 1 else ''})
+    for url, x in o.links.items():
+        name = x['name'] or re.sub(r'^https?://(www\.)?', '', url)[:90]
+        rows.append({'kind': 'link', 'target': url, 'name': name, 't': x['t'], 'how': '',
+                     'desc': x['desc'] or {'pr': 'Pull request', 'slack': 'Slack'}.get(x['kind'], 'Link')})
+    rows.sort(key=lambda r: -r['t'])
+    out = []
+    for r in rows:
+        if r['kind'] == 'file' and not os.path.exists(r['target']):
+            continue
+        out.append(r)
+        if len(out) >= OUT_KEEP:
+            break
+    same = {}
+    for r in out:
+        if r['kind'] == 'file':
+            same.setdefault(r['name'], []).append(r)
+    for rs in same.values():  # 이름이 같은 파일(클러스터마다 values.yaml 등)은 폴더에서 서로 다른 부분을 보여 준다
+        if len(rs) < 2:
+            continue
+        parts = [os.path.dirname(r['target']).split('/') for r in rs]
+        pre = len(os.path.commonprefix(parts))
+        suf = len(os.path.commonprefix([p[pre:][::-1] for p in parts]))
+        for r, p in zip(rs, parts):
+            body = '/'.join(p[pre:len(p) - suf]) or p[-1]
+            r['desc'] = '…/' + body + ('/…' if suf else '')
+    return out
+
+
+def mid(text, n):
+    """가운데를 줄여 앞뒤를 남긴다(파일 이름은 끝의 확장자가 중요하다)."""
+    return text if len(text) <= n else text[:n - 13] + '…' + text[-12:]
+
+
+def render_outputs(outs, handle):
+    if not outs:
+        return ''
+    return '<ul class="rows outs">%s</ul>' % ''.join(
+        '<li class="orow" tabindex="0" data-h="%s" data-t="%s" title="%s" onclick="openOut(this)"><b>%s</b><span>%s</span><em>%s</em></li>'
+        % (escape(handle), escape(r['target']), escape(r['target']), escape(mid(r['name'], 32)), escape(r['desc']),
+           escape(' · '.join(x for x in (r['how'], short_ago(r['t'])) if x)))
+        for r in outs)
+
+
+@per_file
+def _json_file(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+@per_file
+def _omp_sub_info(path):
+    """OMP 하위 작업 기록의 첫 요청과 모델. 앞부분만 읽는다."""
+    task = model = ''
+    try:
+        with open(path, encoding='utf-8', errors='ignore') as f:
+            for _ in range(40):
+                line = f.readline()
+                if not line:
+                    break
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get('type') == 'model_change' and not model:
+                    model = d.get('model') or ''
+                m = d.get('message') or {}
+                if m.get('role') == 'user' and not task:
+                    task = _flat(m.get('content')) if not isinstance(m.get('content'), str) else m['content']
+                if task and model:
+                    break
+    except OSError:
+        pass
+    return ' '.join(task.split())[:300], pretty_model(model.split('/')[-1])
+
+
+def _tail_has(path, needle, size=4000):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(max(0, os.path.getsize(path) - size))
+            return needle in f.read()
+    except OSError:
+        return False
+
+
+def subagents_of(log):
+    """세션 안에서 돈 하위 에이전트(Claude Agent 도구, OMP task). 같은 프로그램 안이라 볼 수만 있다."""
+    if not log or not log.endswith('.jsonl'):
+        return []
+    rows, now, base = [], time.time(), log[:-6]
+    if omp_header(log):
+        for f in glob.glob(os.path.join(base, '*.jsonl')):
+            if os.path.basename(f) in ('__advisor.jsonl', 'changes.jsonl') or (omp_header(f) or {}).get('forkTrigger') != 'task':
+                continue
+            try:
+                mt = os.path.getmtime(f)
+            except OSError:
+                continue
+            task, model = _omp_sub_info(f)
+            busy = not _tail_has(f, b'"session_exit"') and now - mt < 300
+            rows.append({'kind': 'subagent', 'state': 'busy' if busy else 'done', 'name': os.path.basename(f)[:-6],
+                         'desc': task, 'model': model, 't': mt})
+    elif not is_codex_log(log) and not is_copilot_log(log):
+        for meta in glob.glob(os.path.join(base, 'subagents', 'agent-*.meta.json')):
+            m = _json_file(meta)
+            j = meta[:-len('.meta.json')] + '.jsonl'
+            try:
+                mt = os.path.getmtime(j) if os.path.exists(j) else os.path.getmtime(meta)
+            except OSError:
+                continue
+            busy = not m.get('finished') and now - mt < 600  # 끝났다는 표시가 없어도 10분 넘게 조용하면 멈춘 것으로 본다
+            rows.append({'kind': 'subagent', 'state': 'busy' if busy else 'done', 'name': m.get('description') or m.get('agentType') or 'Subagent',
+                         'desc': m.get('agentType') or '', 'model': pretty_model(m.get('model') or ''), 't': mt})
+    rows.sort(key=lambda r: (r['state'] != 'busy', -r['t']))
+    return rows
+
+
+@per_file
+def _last_model(path):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(max(0, os.path.getsize(path) - 200000))
+            ms = re.findall(rb'"model":"([^"]+)"', f.read())
+        return ms[-1].decode('utf-8', 'ignore') if ms else ''
+    except OSError:
+        return ''
+
+
+def advisor_of(log):
+    """OMP 어드바이저가 실제로 붙었으면 그 모델 이름(짧게). 설정만 켜져 있고 안 쓴 세션은 빈 값."""
+    if not log or not log.endswith('.jsonl') or not omp_header(log):
+        return ''
+    raw = _last_model(os.path.join(log[:-6], '__advisor.jsonl')).split('/')[-1]
+    g = re.match(r'gpt-[\d.]+-([a-z]+)$', raw)
+    return g.group(1).capitalize() if g else pretty_model(raw)
+
+
+def render_background(subs, agents):
+    rows = ['<li><i class="dot2 %s"></i><b>%s</b><span title="%s">%s</span><em>Orca pane · %s</em>'
+            '<button class="go" onclick="go(\'%s\')">Go ↗</button>%s</li>'
+            % (sst, escape(who), escape((res or what)[:320]), escape((res or what)[:320]), SUB_LABEL[sst], h,
+               '<button class="end" data-title="%s" onclick="askEnd(\'%s\', this)">Close</button>' % (escape(who + ': ' + what[:60]), h) if sst == 'done' else '')
+            for h, sst, who, what, res in subs]
+    rows += ['<li><i class="dot2 %s"></i><b>%s</b><span title="%s">%s</span><em>%s</em></li>'
+             % (a['state'], escape(a['name']), escape(a['desc']), escape(a['desc']),
+                escape(' · '.join(x for x in ('subagent', a['model'], SUB_LABEL[a['state']] if a['state'] == 'busy' else short_ago(a['t'])) if x)))
+             for a in agents[:12]]
+    return '<ul class="rows">%s</ul>' % ''.join(rows) if rows else ''
+
+
+def open_output(target):
+    """산출물 열기. 주소는 브라우저로, 보는 파일(html·pdf·그림·md)은 기본 앱으로, 나머지는 VS Code(없으면 Finder 에서 위치만)."""
+    if re.match(r'https?://\S+$', target):
+        cmd = ['open', target]
+    elif not target.startswith('/'):
+        return 400, b'bad target'
+    elif not os.path.exists(target):
+        return 404, b'That file is gone'
+    elif os.path.isdir(target):
+        cmd = ['open', '-R', target]  # 폴더(.app 포함)는 실행하지 않고 Finder 에서 보여 준다
+    elif os.path.splitext(target)[1].lower() in VIEW_EXT:
+        cmd = ['open', target]
+    elif any(os.path.isdir(d) for d in ('/Applications/Visual Studio Code.app', os.path.expanduser('~/Applications/Visual Studio Code.app'))):
+        cmd = ['open', '-a', 'Visual Studio Code', target]
+    else:
+        cmd = ['open', '-R', target]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return 500, b'Could not open it'
+    return (200, b'ok') if r.returncode == 0 else (500, b'Could not open it')
 
 
 def ring(done, total):
@@ -2282,17 +2728,14 @@ def render(t, steps, ws):
         subs = [pick]
     sub_card = ('<div class="subs">%s</div>' % ''.join(
         '<span class="sub %s">↳ %s · <b>%s</b></span>' % (sst, escape(who), SUB_LABEL[sst]) for _, sst, who, _, _ in subs)) if subs else ''
-    sub_modal = ('<ul class="rows">%s</ul>' % ''.join(
-        '<li><i class="dot2 %s"></i><b>%s</b><span title="%s">%s</span><em>Orca pane · %s</em>'
-        '<button class="go" onclick="go(\'%s\')">Go ↗</button>%s</li>'
-        % (sst, escape(who), escape((res or what)[:320]), escape((res or what)[:320]), SUB_LABEL[sst], h,
-           '<button class="end" data-title="%s" onclick="askEnd(\'%s\', this)">Close</button>' % (escape(who + ': ' + what[:60]), h) if sst == 'done' else '')
-        for h, sst, who, what, res in subs)) if subs else ''
     sidchip = ('<button class="sid" title="Click to copy: %s" onclick="cp(this,\'%s\')">ID %s</button>' % (escape(resume), sid, sid[:8])) if sid else ''
     chip = '<i class="model">%s</i>' % escape(model) if model else ''
     # 상세 창: 어디서 도는지는 이동 버튼 이름에, 모델·세션 ID 는 버튼 옆 흐린 한 줄에 (위쪽 줄은 상태·칸 이름만)
     where = t.get('_ext') or 'Orca'
-    meta = '<span class="mline">%s%s</span>' % (escape(model) + (' · ' if sid else '') if model else '', sidchip)
+    adv = advisor_of(t.get('log'))
+    mtxt = model + (' + %s advisor' % adv if adv and model else '')
+    meta = '<span class="mline">%s%s</span>' % (escape(mtxt) + (' · ' if sid else '') if mtxt else '', sidchip)
+    outs, agents = outputs_of(t.get('log')), subagents_of(t.get('log'))
     card = ('<a class="card %s" href="#c%s" draggable="false" data-h="%s" data-st="%s" data-wid="%s" data-log="%s" data-title="%s"><div class="row"><span><b class="badge">%s</b>%s</span><small>%s</small></div>'
             '<h3>%s</h3>%s%s%s%s'
             '</a>'
@@ -2306,7 +2749,9 @@ def render(t, steps, ws):
              '<div class="cols"><div class="c1"><h4>Steps</h4>%s</div><div class="c2">%s</div></div>%s</div></div>'
              % (st, cid, LABEL[st], escape(ws), escape(where), stale, ring(sum(1 for f in flow if f['state'] in ('done', 'side')), len(flow)), title, summary, t['handle'], t['handle'], meta,
                 render_flow(flow, st == 'busy', newest_first=False) if flow else '<p class="none">No steps yet</p>',
-                render_tabs({'todo': (len(items), render_todo(items, t.get('log'))), 'background': (len(subs), sub_modal),
+                render_tabs({'outputs': (len(outs), render_outputs(outs, t['handle'])),
+                             'todo': (len(items), render_todo(items, t.get('log'))),
+                             'background': (len(subs) + len(agents), render_background(subs, agents)),
                              'reply': (0, render_reply(reply, dg))}), ''))
     order = (0, since) if st == 'wait' else (1, -since)  # 오래 기다린 내 차례가 맨 위
     cur_step = next((f for f in flow if f['state'] in ('blocked', 'now')), None)
@@ -2325,7 +2770,11 @@ def render(t, steps, ws):
         'ask': (dg.get('ask') or '')[:200],
         'reply': steps.get('last_reply') or dg['recap'] or '',
         'full': (dg.get('full') or '\n'.join(dg.get('block') or []))[:6000],
-        'subs': [{'handle': h, 'state': sst, 'who': who, 'what': what, 'result': (res or what)[:320]} for h, sst, who, what, res in subs]})
+        'subs': [{'handle': h, 'state': sst, 'who': who, 'what': what, 'result': (res or what)[:320]} for h, sst, who, what, res in subs],
+        'advisor': adv,
+        'outputs': [{k: r[k] for k in ('kind', 'target', 'name', 'desc', 'how', 't')} for r in outs],
+        'subagents': [{k: a[k] for k in ('state', 'name', 'desc', 'model', 't')} for a in agents[:12]],
+        'subagent_count': len(agents)})
     return order, card, modal
 
 
@@ -2970,7 +3419,7 @@ def serve():
                         save_config(**{key: req[key]})
                 if 'tab_order' in req:
                     v = req['tab_order']
-                    if not (isinstance(v, list) and sorted(v) == sorted(TAB_KEYS)):
+                    if not good_tab_order(v):
                         return self.send(400, b'bad value')
                     save_config(tab_order=v)
                 if 'theme' in req:
@@ -3000,6 +3449,17 @@ def serve():
                 return self.send(200, b'ok')
             if urlparse(self.path).path == '/move':
                 return self.move()
+            if urlparse(self.path).path == '/open':  # 상세 창 Outputs 한 줄: 그 세션 목록에 있는 것만 연다
+                try:
+                    req = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')
+                except ValueError:
+                    return self.send(400, b'bad')
+                if not isinstance(req, dict) or not isinstance(req.get('t'), str):
+                    return self.send(400, b'bad')
+                info = next((x for x in json.load(open(STATE)).get('sessions', []) if x.get('handle') == req.get('h')), None)
+                if not info or req['t'] not in {o.get('target') for o in info.get('outputs') or []}:
+                    return self.send(404, b'Not an output of this session')
+                return self.send(*open_output(req['t']))
             if urlparse(self.path).path == '/update-seen':  # 어느 탭·브라우저에서든 한 번 확인하면 모든 곳에서 강조를 끈다
                 try:
                     u = load_update()
@@ -4091,7 +4551,7 @@ border-radius:12px;padding:10px;gap:8px;flex-wrap:wrap;align-items:center;box-sh
 ::-webkit-scrollbar-corner{background:transparent}
 
 header{position:relative;overflow:visible}.brand .tag{font-style:normal;font-size:11px;font-weight:500;color:var(--ink3);margin-left:6px}.sea{position:absolute;left:0;right:0;bottom:0;height:44px;pointer-events:none;overflow:hidden}.sea:after{content:"";position:absolute;left:0;right:0;bottom:2px;height:6px;background:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20width%3D%2232%22%20height%3D%226%22%20viewBox%3D%220%200%2032%206%22%3E%3Cpath%20d%3D%22M0%203%20Q4%200.5%208%203%20T16%203%20T24%203%20T32%203%22%20fill%3D%22none%22%20stroke%3D%22%23cbd5e1%22%20stroke-width%3D%221.4%22/%3E%3C/svg%3E") repeat-x;opacity:.7}.orca{position:absolute;bottom:-1px;width:30px;height:52px;color:var(--ink3);transform:translateY(110%);transform-origin:50% 45%;animation:spyhop 3.2s linear forwards;pointer-events:none}.orca svg{display:block}@keyframes spyhop{0%,5%{transform:translateY(110%) rotate(0)}30%{transform:translateY(45%) rotate(0);animation-timing-function:ease-in-out}42%{transform:translateY(45%) rotate(-1.5deg);animation-timing-function:ease-in-out}56%{transform:translateY(45%) rotate(1.5deg);animation-timing-function:ease-in-out}68%{transform:translateY(45%) rotate(0);animation-timing-function:ease-in-out}100%{transform:translateY(110%) rotate(0)}}@media (prefers-reduced-motion:reduce){.orca{display:none}}
-.brand .guide{display:block;margin-top:2px;font-size:10.5px;color:var(--ink3);opacity:.85}.legend{display:flex;gap:12px;margin-top:6px;font-size:10.5px;color:var(--ink3)}.legend span{display:inline-flex;align-items:center;gap:4px}.lg{width:9px;height:9px;border-radius:50%;display:inline-block;border:2px solid transparent;box-sizing:border-box}.lg.done{background:var(--done)}.lg.side{background:var(--side)}.lg.now{background:var(--now)}.lg.blocked{border-color:var(--wait);background:var(--card)}.lg.left{border-color:var(--left);background:var(--card)}.gear{display:flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;color:var(--ink3);margin-left:4px;align-self:center}.gear:hover{background:var(--col);color:var(--ink)}.box.set{width:min(760px,94vw);border-top-color:var(--ink3)}.stt{font-size:15px}.set h4{margin:16px 0 4px}.hint{margin:0 0 8px;color:var(--ink3);font-size:11.5px}.opts{display:grid;gap:6px}.box.set{padding:16px 22px 6px}.box.set>.row{padding-bottom:12px}.sg{display:grid;grid-template-columns:170px 1fr;gap:18px;align-items:center;padding:16px 0;border-top:1px solid var(--line)}.sgl b{display:block;font-size:12.5px}.sgl small{display:block;margin-top:2px;font-size:11px;color:var(--ink3);line-height:1.35}.sgr{min-width:0}.sgr .sel{min-width:0;width:100%;max-width:320px}.sgr .pills{width:max-content}.sw{position:relative;display:inline-block;width:38px;height:22px;cursor:pointer}.sw input{display:none}.sw i{position:absolute;inset:0;border-radius:11px;background:var(--left);transition:.2s}.sw i:after{content:'';position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:.2s;box-shadow:0 1px 2px rgba(0,0,0,.25)}.sw input:checked+i{background:var(--wait)}.sw input:checked+i:after{left:19px}.tm{display:grid;grid-template-columns:192px minmax(0,1fr);gap:10px}.tm-l{display:flex;flex-direction:column;gap:6px;min-width:0}.sgr .tm-l .pills{width:auto}.tm-l .pills button{flex:1;text-align:center}.tm-l[data-side=light] .dk,.tm-l[data-side=dark] .lt{display:none}.tm-list{position:relative;max-height:180px;overflow:auto;scrollbar-width:none}.tm-list::-webkit-scrollbar{display:none}.tm-it{all:unset;box-sizing:border-box;display:flex;align-items:center;gap:8px;width:100%;margin:1px 0;padding:5px 8px;border-radius:7px;font-size:12px;color:var(--ink);cursor:pointer}.tm-it:hover{background:color-mix(in srgb,var(--ink) 7%,transparent)}.tm-it:focus-visible{outline:2px solid var(--ink3)}.tm-it.on{background:color-mix(in srgb,var(--ink) 11%,transparent);font-weight:700}.tm-it .sm-ck{display:none;margin-left:auto;flex:none}.tm-it.on .sm-ck{display:block}.tm-n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tm-dot{display:block;flex:none;width:10px;height:10px;border-radius:50%;background:var(--wait)}.tm-pv{display:flex;flex-direction:column;gap:5px;min-width:0;padding:7px;border-radius:12px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}.tm-pv>b{font-size:12px}.tm-cs{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:6px;border-radius:10px;background:var(--col)}.tm-c{min-width:0;padding:6px 8px;border-radius:8px;background:var(--card);border-left:4px solid var(--sc);box-shadow:0 1px 1px rgba(9,30,66,.15)}.tm-c.w{--sc:var(--wait)}.tm-c.u{--sc:var(--busy)}.tm-c em{font-style:normal;font-size:11px;font-weight:700;color:var(--sc)}.tm-c h4{margin:2px 0 5px;font-size:11.5px;line-height:1.3;color:var(--ink)}.tm-c p{display:flex;align-items:center;gap:6px;margin:3px 0;font-size:10.5px;color:var(--ink2)}.tm-c p.cu{font-weight:700;color:var(--ink)}.tm-c i{flex:none;width:9px;height:9px;border-radius:50%}.tm-c .dn{background:var(--done)}.tm-c .nw{background:var(--now)}.tm-c .sd{background:var(--side)}.tm-c .lf{background:var(--card);border:2px solid var(--left)}@media (max-width:640px){.tm{grid-template-columns:1fr}}@media (max-width:640px){.sg{grid-template-columns:1fr;gap:8px}}.mets{display:grid;grid-template-columns:1fr 1fr;gap:10px}.met{border:1px solid var(--line);border-radius:8px;padding:8px 10px;display:grid;grid-template-columns:auto 1fr;align-items:center;column-gap:8px;color:var(--wait)}.met span{font-size:11px;color:var(--ink3);grid-column:1/3}.met b{font-size:20px;color:var(--ink)}.met svg{width:100%;height:28px}.met small{grid-column:1/3;font-size:10.5px;color:var(--ink3)}.sel{font:inherit;font-size:13px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-width:280px}.opt{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:8px;padding:8px 10px;cursor:pointer}.opt:has(input:checked){border-color:var(--wait);background:color-mix(in srgb,var(--wait) 7%,var(--card))}.opt span{display:flex;flex-direction:column}.opt small{color:var(--ink3);font-size:11px}.tog{align-items:center}.seg2{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:6px 0;font-size:12px;color:var(--ink2)}.pills{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}.pills button{all:unset;cursor:pointer;padding:5px 12px;font-size:11.5px;color:var(--ink3)}.pills button:not(.on):not([disabled]):hover{background:var(--col);color:var(--ink)}.pills button+button{border-left:1px solid var(--line)}.pills button[disabled]{opacity:.4;cursor:default}.pills button.on{background:var(--wait);color:var(--wait-tx,#fff);font-weight:700}.card{transition:transform .28s cubic-bezier(.16,1,.3,1),box-shadow .28s cubic-bezier(.16,1,.3,1),border-color .3s ease,background-color .3s ease}.card:hover{transform:translateY(-2px);box-shadow:0 8px 22px rgba(15,23,42,.12)}.card.fresh{animation:fresh .5s cubic-bezier(.16,1,.3,1)}@keyframes fresh{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}.card.floating{box-shadow:0 18px 44px rgba(15,23,42,.30);transition:none}.card.floating.nope{opacity:.85;filter:grayscale(.5)}.card.floating.nope:before{content:'Working · can’t move yet';position:absolute;top:-11px;right:12px;font-size:11px;font-weight:700;color:#fff;background:#8b95a1;border-radius:999px;padding:3px 9px}.col{transition:background-color .2s ease,box-shadow .2s ease}.col.drop{box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--wait) 60%,transparent)}main{transition:grid-template-columns .34s cubic-bezier(.16,1,.3,1)}.col.ghost{background:color-mix(in srgb,var(--wait) 5%,transparent);border:1.5px dashed color-mix(in srgb,var(--wait) 35%,var(--line));border-radius:12px;opacity:0;transform:translateX(-14px);transition:opacity .3s cubic-bezier(.16,1,.3,1),transform .34s cubic-bezier(.16,1,.3,1)}.col.ghost.open{opacity:1;transform:none}.col.ghost h2{font-size:11px;letter-spacing:.02em;color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.slot{display:flex;align-items:center;gap:7px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:11px 10px;margin-top:8px;box-shadow:0 1px 2px rgba(15,23,42,.06);animation:slotin .38s cubic-bezier(.16,1,.3,1) both}.slot:before{content:'+';flex:none;width:18px;height:18px;border-radius:6px;background:color-mix(in srgb,var(--wait) 16%,transparent);color:var(--wait);font-weight:800;font-size:13px;line-height:18px;text-align:center}.slot.drop{border-color:var(--wait);background:color-mix(in srgb,var(--wait) 10%,var(--card));transform:translateX(3px) scale(1.03);box-shadow:0 6px 16px color-mix(in srgb,var(--wait) 25%,transparent)}@keyframes slotin{from{opacity:0;transform:translateX(-12px)}to{opacity:1;transform:none}}#toast{bottom:28px;transform:translate(-50%,16px);font-size:13px;font-weight:600;padding:11px 18px;border-radius:12px;box-shadow:0 10px 30px rgba(15,23,42,.25);transition:opacity .25s ease,transform .3s cubic-bezier(.16,1,.3,1)}#toast.on{opacity:.96;transform:translate(-50%,0)}.modal:target .bg{backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}.card.moving{opacity:.9}@media (prefers-reduced-motion:reduce){.card,.slot,.col.ghost,#toast,.land{transition:none!important;animation:none!important}}.acts{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}.acts .go,.acts .end{margin:0}.mline{margin-left:8px;font-size:11.5px;color:var(--ink3);display:inline-flex;align-items:center;gap:4px}.mline .sid{background:transparent;padding:0;color:var(--ink3);font-weight:500}.mline .sid:hover{color:var(--ink)}.where{font-size:11.5px;color:var(--ink3)}.where:before{content:'· ';}/* 앱 디자인 */html,body{height:100%}body{padding:0!important;display:flex;flex-direction:column;overflow:hidden}#sc{flex:1;min-height:0;overflow:auto;padding:0 32px 32px;scrollbar-width:thin}header{background:transparent!important;box-shadow:none!important;border-radius:0!important;flex-wrap:wrap!important;flex:none;margin:0!important;padding:4px 12px 4px 32px!important;min-height:38px;box-sizing:border-box}html.app header{padding-left:84px!important}header .vbar{margin:0 auto}.tiles{display:flex;align-items:center}.subbar{margin:24px 2px 28px!important;display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap}.subbar h1{margin:0;font-size:26px;letter-spacing:-.02em;line-height:1.1;color:var(--ink)}.subbar .ver{align-self:center;margin-left:0}.subbar .legend{margin:0 0 0 auto;font-size:11px;color:var(--ink3)}.subbar>small{font-size:10.5px}.tabs{gap:0!important;border-bottom:0!important;background:color-mix(in srgb,var(--ink) 8%,transparent);border-radius:8px;padding:2px!important}.tabs .tab{border-radius:6px!important;padding:3px 14px!important;border:0!important;margin:0!important}.tabs .tab.on{background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.18)}.tabs .tab:after{display:none!important}main{gap:20px!important}header{z-index:8;background:var(--bg)!important;transition:box-shadow .2s ease}header.scrolled{box-shadow:0 1px 0 var(--line)!important}.col.scroll h2{position:sticky;top:-10px;z-index:2;background:var(--col);margin:-10px -8px 6px!important;padding:10px 12px 8px;border-radius:10px 10px 0 0}.modal .box:not(.set){display:flex;flex-direction:column;overflow:hidden!important}.modal .box:not(.set)>.cols{min-height:0;overflow:auto;margin:0 -18px -16px;padding:0 18px 16px}.box.set>.row{position:sticky;top:-16px;z-index:3;background:var(--card);margin:-16px -22px 0;padding:16px 22px 12px!important}/* 컴포넌트 */.modal:target{display:flex!important;align-items:center;justify-content:center}.modal:target .box{margin:0 auto!important;max-height:88vh!important}.box.set .pills{background:color-mix(in srgb,var(--ink) 8%,transparent)!important;border:0!important;border-radius:8px!important;padding:2px!important}.box.set .pills button{border:0!important;border-radius:6px!important;background:transparent!important}.box.set .pills button.on{background:var(--card)!important;color:var(--ink)!important;box-shadow:0 1px 2px rgba(0,0,0,.18)}.sm-dd{position:relative;display:inline-block}.sm-btn{all:unset;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:space-between;gap:10px;min-width:260px;padding:6px 10px 6px 12px;border-radius:9px;background:var(--card);border:1px solid var(--line);box-shadow:0 1px 2px rgba(0,0,0,.12);font-size:12.5px;color:var(--ink);cursor:pointer}.sm-btn:hover{border-color:color-mix(in srgb,var(--ink) 25%,transparent)}.sm-btn small{margin-left:6px;color:var(--ink3);font-size:11px}.sm-btn i{font-style:normal;color:var(--ink3)}.sm-pop{display:none;position:absolute;top:calc(100% + 6px);left:0;z-index:20;border-radius:12px;box-shadow:0 12px 30px rgba(0,0,0,.3)}.sm-dd.open .sm-pop{display:block}.sm-pop:after{content:"";position:absolute;left:1px;right:1px;bottom:1px;height:24px;border-radius:0 0 12px 12px;pointer-events:none;background:linear-gradient(transparent,var(--card))}.sm-list{width:340px;max-width:100%;max-height:230px;overflow:auto;border-radius:12px;background:var(--card);border:1px solid var(--line);scrollbar-width:none;padding-bottom:6px}.sm-list::-webkit-scrollbar{display:none}.sm-h{position:sticky;top:0;z-index:1;background:color-mix(in srgb,var(--card) 96%,var(--ink));padding:7px 12px 5px;border-bottom:1px solid var(--line);font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--ink3)}.sm-h small{margin-left:5px;font-weight:500;letter-spacing:0;text-transform:none}.sm-it{all:unset;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;width:calc(100% - 8px);margin:2px 4px;padding:6px 10px;border-radius:7px;font-size:12.5px;color:var(--ink);cursor:pointer}.sm-it:hover{background:color-mix(in srgb,var(--ink) 7%,transparent)}.sm-it .sm-ck{display:none}.sm-it.on{background:var(--wait);color:var(--wait-tx,#fff);font-weight:600}.sm-it.on .sm-ck{display:block}.sortm .menu{background:color-mix(in srgb,var(--card) 82%,transparent)!important;-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);border-radius:9px!important;padding:5px!important;box-shadow:0 10px 30px rgba(0,0,0,.3)!important}.sortm .menu button{border-radius:5px!important;padding:3px 10px!important;position:relative}.sortm .menu button:hover{background:var(--wait)!important;color:var(--wait-tx,#fff)!important}.cact{border-radius:0 0 12px 12px!important;background:color-mix(in srgb,var(--card) 85%,transparent)!important;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}.cact .cg{background:var(--wait)!important;color:var(--wait-tx,#fff)!important;border:0!important;border-radius:999px!important}.cact .ce{border:0!important;background:transparent!important;color:#e5534b!important}#toast{background:color-mix(in srgb,var(--card) 80%,transparent)!important;color:var(--ink)!important;-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);border-radius:12px!important;padding:9px 16px!important;font-size:12.5px!important;box-shadow:0 10px 30px rgba(0,0,0,.3),0 0 0 1px var(--line)!important}#toast.on{opacity:1!important}/* 움직임 */.tabs{position:relative}.tabs .tab{position:relative;z-index:1}.tabs.k .tab.on{background:transparent!important;box-shadow:none!important}.tabs .knob{position:absolute;top:2px;bottom:2px;left:0;width:0;border-radius:6px;background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.18);z-index:0;transition:left .36s cubic-bezier(.2,.9,.3,1.12),width .36s cubic-bezier(.2,.9,.3,1.12)}.modal:target .box{animation:sheet .34s cubic-bezier(.2,.9,.3,1.12)!important}@keyframes sheet{from{opacity:0;transform:scale(.94)}to{opacity:1;transform:none}}.card.turned .badge{display:inline-block;animation:turned .6s cubic-bezier(.2,.9,.3,1.2)}@keyframes turned{0%{color:var(--busy);transform:none}45%{transform:scale(1.18)}100%{transform:none}}.card.floating{scale:1.05;background:color-mix(in srgb,#fff 4%,var(--card))!important;box-shadow:0 24px 48px rgba(0,0,0,.38),0 6px 14px rgba(0,0,0,.22),0 0 0 1px color-mix(in srgb,var(--wait) 40%,transparent)!important;transition:scale .22s cubic-bezier(.34,1.56,.64,1)!important}.land{height:0;margin-top:0;border-radius:10px;background:color-mix(in srgb,var(--wait) 9%,transparent);outline:2px dashed color-mix(in srgb,var(--wait) 50%,transparent);outline-offset:-2px;transition:height .22s cubic-bezier(.2,.8,.2,1),margin-top .22s cubic-bezier(.2,.8,.2,1)}.land.on{height:var(--h);margin-top:8px}.card.dragging{opacity:1!important;background:transparent!important;box-shadow:none!important;outline:2px dashed color-mix(in srgb,var(--ink) 22%,transparent);outline-offset:-2px}.card.dragging>*{visibility:hidden}.col.drop{box-shadow:none!important;outline:2px dashed color-mix(in srgb,var(--wait) 60%,transparent);outline-offset:-2px}#toast.on{animation:hud .3s cubic-bezier(.2,.9,.3,1.2)}@keyframes hud{from{opacity:0;transform:translate(-50%,6px) scale(.92)}to{opacity:1;transform:translate(-50%,0)}}@media (prefers-reduced-motion:reduce){.tabs .knob{transition:none}.modal:target .box,.card.turned .badge,#toast.on{animation:none!important}.card.floating{scale:1;rotate:0deg}}#sc,.col.scroll,.box.set,.modal .box>.cols,.raw .md,.raw .md pre,.raw .md .tw{scrollbar-width:auto!important;scrollbar-color:auto!important}#sc::-webkit-scrollbar,.col.scroll::-webkit-scrollbar,.box.set::-webkit-scrollbar,.modal .box>.cols::-webkit-scrollbar,.raw .md::-webkit-scrollbar,.raw .md pre::-webkit-scrollbar,.raw .md .tw::-webkit-scrollbar{width:10px}#sc::-webkit-scrollbar-track,.col.scroll::-webkit-scrollbar-track,.box.set::-webkit-scrollbar-track,.modal .box>.cols::-webkit-scrollbar-track,.raw .md::-webkit-scrollbar-track,.raw .md pre::-webkit-scrollbar-track,.raw .md .tw::-webkit-scrollbar-track{background:transparent}#sc::-webkit-scrollbar-thumb,.col.scroll::-webkit-scrollbar-thumb,.box.set::-webkit-scrollbar-thumb,.modal .box>.cols::-webkit-scrollbar-thumb,.raw .md::-webkit-scrollbar-thumb,.raw .md pre::-webkit-scrollbar-thumb,.raw .md .tw::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--ink) 22%,transparent);border-radius:5px;border:3px solid transparent;background-clip:padding-box}.col.scroll::-webkit-scrollbar-track{margin:42px 0 10px}.box.set::-webkit-scrollbar-track{margin:52px 0 12px}.find{position:relative;margin-left:8px;align-self:center}.find input{box-sizing:border-box;width:200px;height:28px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit;font-size:12px;transition:width .2s ease}.find input:focus{width:300px;outline:none;border-color:var(--wait)}.fpop{display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:30;width:360px;max-width:80vw;padding:5px;border-radius:12px;background:var(--card);border:1px solid var(--line);box-shadow:0 12px 30px rgba(0,0,0,.3)}.fpop.on{display:block}.fpop p{margin:6px 8px;font-size:12px;color:var(--ink3)}.fit{all:unset;box-sizing:border-box;display:block;width:100%;padding:7px 9px;border-radius:8px;cursor:pointer}.fit:hover,.fit:focus-visible{background:color-mix(in srgb,var(--ink) 7%,transparent)}.fit b{display:block;font-size:12.5px;color:var(--ink)}.fit em{font-style:normal;font-size:11px;font-weight:700;margin-right:6px}.fit em.wait{color:var(--wait)}.fit em.busy{color:var(--busy)}.fit small{display:block;margin-top:2px;font-size:11px;color:var(--ink3)}.card.found{outline:2px solid var(--wait);outline-offset:2px}/* 상세 창: 위·아래를 선으로 가르고 여백을 넉넉히. 오른쪽은 탭 하나 */.modal .hero{padding-bottom:22px;border-bottom:1px solid var(--line);margin-bottom:0}.modal .hero h2{margin-bottom:8px}.modal .hero .sum{line-height:1.6}.modal .acts{margin-top:14px}.modal .box:not(.set)>.cols{gap:0;padding-top:24px}.modal .cols .c1{padding-right:30px}.modal .cols .c2{padding-left:30px;border-left:1px solid var(--line)}.modal .c1>h4{display:none}.modal .flow .nc{border:0!important;background:none!important;padding:2px 0!important}.modal .flow .n{padding-bottom:16px}.modal .flow .n.done .nh span{color:var(--ink3);font-weight:500}@media (max-width:760px){.modal .cols .c1{padding-right:0}.modal .cols .c2{padding-left:0;border-left:0;border-top:1px solid var(--line);padding-top:22px;margin-top:10px}}.dbar{display:flex;flex-wrap:wrap;gap:24px;border-bottom:1px solid var(--line);margin-bottom:14px}.dtb{all:unset;cursor:pointer;padding:0 0 10px;margin-bottom:-1px;font-size:12.5px;font-weight:600;color:var(--ink3);border-bottom:2px solid transparent}.dtb:hover{color:var(--ink2)}.dtb small{font-weight:500;margin-left:3px}.dtb.on{color:var(--ink);border-bottom-color:var(--ink)}.dtb.drag{opacity:.4}.dpane{display:none}.dpane.on{display:block}.dpane .todo li{padding:8px 2px}.rows{list-style:none;margin:0;padding:0}.rows li{display:flex;align-items:center;gap:10px;padding:10px 0;font-size:13px}.rows b{color:var(--ink);font-weight:500;flex:none}.rows span{color:var(--ink3);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px}.rows em{font-style:normal;font-size:11.5px;color:var(--ink3);white-space:nowrap}.rows .go,.rows .end{padding:2px 8px;font-size:11px;margin:0}.dot2{width:7px;height:7px;border-radius:50%;flex:none;background:var(--ink3)}.dot2.busy{background:var(--busy)}.dot2.done{background:var(--done)}.dot2.wait{background:var(--wait)}__THEME_CSS__</style></head><body><script>
+.brand .guide{display:block;margin-top:2px;font-size:10.5px;color:var(--ink3);opacity:.85}.legend{display:flex;gap:12px;margin-top:6px;font-size:10.5px;color:var(--ink3)}.legend span{display:inline-flex;align-items:center;gap:4px}.lg{width:9px;height:9px;border-radius:50%;display:inline-block;border:2px solid transparent;box-sizing:border-box}.lg.done{background:var(--done)}.lg.side{background:var(--side)}.lg.now{background:var(--now)}.lg.blocked{border-color:var(--wait);background:var(--card)}.lg.left{border-color:var(--left);background:var(--card)}.gear{display:flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;color:var(--ink3);margin-left:4px;align-self:center}.gear:hover{background:var(--col);color:var(--ink)}.box.set{width:min(760px,94vw);border-top-color:var(--ink3)}.stt{font-size:15px}.set h4{margin:16px 0 4px}.hint{margin:0 0 8px;color:var(--ink3);font-size:11.5px}.opts{display:grid;gap:6px}.box.set{padding:16px 22px 6px}.box.set>.row{padding-bottom:12px}.sg{display:grid;grid-template-columns:170px 1fr;gap:18px;align-items:center;padding:16px 0;border-top:1px solid var(--line)}.sgl b{display:block;font-size:12.5px}.sgl small{display:block;margin-top:2px;font-size:11px;color:var(--ink3);line-height:1.35}.sgr{min-width:0}.sgr .sel{min-width:0;width:100%;max-width:320px}.sgr .pills{width:max-content}.sw{position:relative;display:inline-block;width:38px;height:22px;cursor:pointer}.sw input{display:none}.sw i{position:absolute;inset:0;border-radius:11px;background:var(--left);transition:.2s}.sw i:after{content:'';position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:.2s;box-shadow:0 1px 2px rgba(0,0,0,.25)}.sw input:checked+i{background:var(--wait)}.sw input:checked+i:after{left:19px}.tm{display:grid;grid-template-columns:192px minmax(0,1fr);gap:10px}.tm-l{display:flex;flex-direction:column;gap:6px;min-width:0}.sgr .tm-l .pills{width:auto}.tm-l .pills button{flex:1;text-align:center}.tm-l[data-side=light] .dk,.tm-l[data-side=dark] .lt{display:none}.tm-list{position:relative;max-height:180px;overflow:auto;scrollbar-width:none}.tm-list::-webkit-scrollbar{display:none}.tm-it{all:unset;box-sizing:border-box;display:flex;align-items:center;gap:8px;width:100%;margin:1px 0;padding:5px 8px;border-radius:7px;font-size:12px;color:var(--ink);cursor:pointer}.tm-it:hover{background:color-mix(in srgb,var(--ink) 7%,transparent)}.tm-it:focus-visible{outline:2px solid var(--ink3)}.tm-it.on{background:color-mix(in srgb,var(--ink) 11%,transparent);font-weight:700}.tm-it .sm-ck{display:none;margin-left:auto;flex:none}.tm-it.on .sm-ck{display:block}.tm-n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tm-dot{display:block;flex:none;width:10px;height:10px;border-radius:50%;background:var(--wait)}.tm-pv{display:flex;flex-direction:column;gap:5px;min-width:0;padding:7px;border-radius:12px;background:var(--bg);color:var(--ink);border:1px solid var(--line)}.tm-pv>b{font-size:12px}.tm-cs{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:6px;border-radius:10px;background:var(--col)}.tm-c{min-width:0;padding:6px 8px;border-radius:8px;background:var(--card);border-left:4px solid var(--sc);box-shadow:0 1px 1px rgba(9,30,66,.15)}.tm-c.w{--sc:var(--wait)}.tm-c.u{--sc:var(--busy)}.tm-c em{font-style:normal;font-size:11px;font-weight:700;color:var(--sc)}.tm-c h4{margin:2px 0 5px;font-size:11.5px;line-height:1.3;color:var(--ink)}.tm-c p{display:flex;align-items:center;gap:6px;margin:3px 0;font-size:10.5px;color:var(--ink2)}.tm-c p.cu{font-weight:700;color:var(--ink)}.tm-c i{flex:none;width:9px;height:9px;border-radius:50%}.tm-c .dn{background:var(--done)}.tm-c .nw{background:var(--now)}.tm-c .sd{background:var(--side)}.tm-c .lf{background:var(--card);border:2px solid var(--left)}@media (max-width:640px){.tm{grid-template-columns:1fr}}@media (max-width:640px){.sg{grid-template-columns:1fr;gap:8px}}.mets{display:grid;grid-template-columns:1fr 1fr;gap:10px}.met{border:1px solid var(--line);border-radius:8px;padding:8px 10px;display:grid;grid-template-columns:auto 1fr;align-items:center;column-gap:8px;color:var(--wait)}.met span{font-size:11px;color:var(--ink3);grid-column:1/3}.met b{font-size:20px;color:var(--ink)}.met svg{width:100%;height:28px}.met small{grid-column:1/3;font-size:10.5px;color:var(--ink3)}.sel{font:inherit;font-size:13px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-width:280px}.opt{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:8px;padding:8px 10px;cursor:pointer}.opt:has(input:checked){border-color:var(--wait);background:color-mix(in srgb,var(--wait) 7%,var(--card))}.opt span{display:flex;flex-direction:column}.opt small{color:var(--ink3);font-size:11px}.tog{align-items:center}.seg2{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:6px 0;font-size:12px;color:var(--ink2)}.pills{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}.pills button{all:unset;cursor:pointer;padding:5px 12px;font-size:11.5px;color:var(--ink3)}.pills button:not(.on):not([disabled]):hover{background:var(--col);color:var(--ink)}.pills button+button{border-left:1px solid var(--line)}.pills button[disabled]{opacity:.4;cursor:default}.pills button.on{background:var(--wait);color:var(--wait-tx,#fff);font-weight:700}.card{transition:transform .28s cubic-bezier(.16,1,.3,1),box-shadow .28s cubic-bezier(.16,1,.3,1),border-color .3s ease,background-color .3s ease}.card:hover{transform:translateY(-2px);box-shadow:0 8px 22px rgba(15,23,42,.12)}.card.fresh{animation:fresh .5s cubic-bezier(.16,1,.3,1)}@keyframes fresh{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}.card.floating{box-shadow:0 18px 44px rgba(15,23,42,.30);transition:none}.card.floating.nope{opacity:.85;filter:grayscale(.5)}.card.floating.nope:before{content:'Working · can’t move yet';position:absolute;top:-11px;right:12px;font-size:11px;font-weight:700;color:#fff;background:#8b95a1;border-radius:999px;padding:3px 9px}.col{transition:background-color .2s ease,box-shadow .2s ease}.col.drop{box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--wait) 60%,transparent)}main{transition:grid-template-columns .34s cubic-bezier(.16,1,.3,1)}.col.ghost{background:color-mix(in srgb,var(--wait) 5%,transparent);border:1.5px dashed color-mix(in srgb,var(--wait) 35%,var(--line));border-radius:12px;opacity:0;transform:translateX(-14px);transition:opacity .3s cubic-bezier(.16,1,.3,1),transform .34s cubic-bezier(.16,1,.3,1)}.col.ghost.open{opacity:1;transform:none}.col.ghost h2{font-size:11px;letter-spacing:.02em;color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.slot{display:flex;align-items:center;gap:7px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:11px 10px;margin-top:8px;box-shadow:0 1px 2px rgba(15,23,42,.06);animation:slotin .38s cubic-bezier(.16,1,.3,1) both}.slot:before{content:'+';flex:none;width:18px;height:18px;border-radius:6px;background:color-mix(in srgb,var(--wait) 16%,transparent);color:var(--wait);font-weight:800;font-size:13px;line-height:18px;text-align:center}.slot.drop{border-color:var(--wait);background:color-mix(in srgb,var(--wait) 10%,var(--card));transform:translateX(3px) scale(1.03);box-shadow:0 6px 16px color-mix(in srgb,var(--wait) 25%,transparent)}@keyframes slotin{from{opacity:0;transform:translateX(-12px)}to{opacity:1;transform:none}}#toast{bottom:28px;transform:translate(-50%,16px);font-size:13px;font-weight:600;padding:11px 18px;border-radius:12px;box-shadow:0 10px 30px rgba(15,23,42,.25);transition:opacity .25s ease,transform .3s cubic-bezier(.16,1,.3,1)}#toast.on{opacity:.96;transform:translate(-50%,0)}.modal:target .bg{backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}.card.moving{opacity:.9}@media (prefers-reduced-motion:reduce){.card,.slot,.col.ghost,#toast,.land{transition:none!important;animation:none!important}}.acts{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}.acts .go,.acts .end{margin:0}.mline{margin-left:8px;font-size:11.5px;color:var(--ink3);display:inline-flex;align-items:center;gap:4px}.mline .sid{background:transparent;padding:0;color:var(--ink3);font-weight:500}.mline .sid:hover{color:var(--ink)}.where{font-size:11.5px;color:var(--ink3)}.where:before{content:'· ';}/* 앱 디자인 */html,body{height:100%}body{padding:0!important;display:flex;flex-direction:column;overflow:hidden}#sc{flex:1;min-height:0;overflow:auto;padding:0 32px 32px;scrollbar-width:thin}header{background:transparent!important;box-shadow:none!important;border-radius:0!important;flex-wrap:wrap!important;flex:none;margin:0!important;padding:4px 12px 4px 32px!important;min-height:38px;box-sizing:border-box}html.app header{padding-left:84px!important}header .vbar{margin:0 auto}.tiles{display:flex;align-items:center}.subbar{margin:24px 2px 28px!important;display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap}.subbar h1{margin:0;font-size:26px;letter-spacing:-.02em;line-height:1.1;color:var(--ink)}.subbar .ver{align-self:center;margin-left:0}.subbar .legend{margin:0 0 0 auto;font-size:11px;color:var(--ink3)}.subbar>small{font-size:10.5px}.tabs{gap:0!important;border-bottom:0!important;background:color-mix(in srgb,var(--ink) 8%,transparent);border-radius:8px;padding:2px!important}.tabs .tab{border-radius:6px!important;padding:3px 14px!important;border:0!important;margin:0!important}.tabs .tab.on{background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.18)}.tabs .tab:after{display:none!important}main{gap:20px!important}header{z-index:8;background:var(--bg)!important;transition:box-shadow .2s ease}header.scrolled{box-shadow:0 1px 0 var(--line)!important}.col.scroll h2{position:sticky;top:-10px;z-index:2;background:var(--col);margin:-10px -8px 6px!important;padding:10px 12px 8px;border-radius:10px 10px 0 0}.modal .box:not(.set){display:flex;flex-direction:column;overflow:hidden!important}.modal .box:not(.set)>.cols{min-height:0;overflow:auto;margin:0 -18px -16px;padding:0 18px 16px}.box.set>.row{position:sticky;top:-16px;z-index:3;background:var(--card);margin:-16px -22px 0;padding:16px 22px 12px!important}/* 컴포넌트 */.modal:target{display:flex!important;align-items:center;justify-content:center}.modal:target .box{margin:0 auto!important;max-height:88vh!important}.box.set .pills{background:color-mix(in srgb,var(--ink) 8%,transparent)!important;border:0!important;border-radius:8px!important;padding:2px!important}.box.set .pills button{border:0!important;border-radius:6px!important;background:transparent!important}.box.set .pills button.on{background:var(--card)!important;color:var(--ink)!important;box-shadow:0 1px 2px rgba(0,0,0,.18)}.sm-dd{position:relative;display:inline-block}.sm-btn{all:unset;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:space-between;gap:10px;min-width:260px;padding:6px 10px 6px 12px;border-radius:9px;background:var(--card);border:1px solid var(--line);box-shadow:0 1px 2px rgba(0,0,0,.12);font-size:12.5px;color:var(--ink);cursor:pointer}.sm-btn:hover{border-color:color-mix(in srgb,var(--ink) 25%,transparent)}.sm-btn small{margin-left:6px;color:var(--ink3);font-size:11px}.sm-btn i{font-style:normal;color:var(--ink3)}.sm-pop{display:none;position:absolute;top:calc(100% + 6px);left:0;z-index:20;border-radius:12px;box-shadow:0 12px 30px rgba(0,0,0,.3)}.sm-dd.open .sm-pop{display:block}.sm-pop:after{content:"";position:absolute;left:1px;right:1px;bottom:1px;height:24px;border-radius:0 0 12px 12px;pointer-events:none;background:linear-gradient(transparent,var(--card))}.sm-list{width:340px;max-width:100%;max-height:230px;overflow:auto;border-radius:12px;background:var(--card);border:1px solid var(--line);scrollbar-width:none;padding-bottom:6px}.sm-list::-webkit-scrollbar{display:none}.sm-h{position:sticky;top:0;z-index:1;background:color-mix(in srgb,var(--card) 96%,var(--ink));padding:7px 12px 5px;border-bottom:1px solid var(--line);font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--ink3)}.sm-h small{margin-left:5px;font-weight:500;letter-spacing:0;text-transform:none}.sm-it{all:unset;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;width:calc(100% - 8px);margin:2px 4px;padding:6px 10px;border-radius:7px;font-size:12.5px;color:var(--ink);cursor:pointer}.sm-it:hover{background:color-mix(in srgb,var(--ink) 7%,transparent)}.sm-it .sm-ck{display:none}.sm-it.on{background:var(--wait);color:var(--wait-tx,#fff);font-weight:600}.sm-it.on .sm-ck{display:block}.sortm .menu{background:color-mix(in srgb,var(--card) 82%,transparent)!important;-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);border-radius:9px!important;padding:5px!important;box-shadow:0 10px 30px rgba(0,0,0,.3)!important}.sortm .menu button{border-radius:5px!important;padding:3px 10px!important;position:relative}.sortm .menu button:hover{background:var(--wait)!important;color:var(--wait-tx,#fff)!important}.cact{border-radius:0 0 12px 12px!important;background:color-mix(in srgb,var(--card) 85%,transparent)!important;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}.cact .cg{background:var(--wait)!important;color:var(--wait-tx,#fff)!important;border:0!important;border-radius:999px!important}.cact .ce{border:0!important;background:transparent!important;color:#e5534b!important}#toast{background:color-mix(in srgb,var(--card) 80%,transparent)!important;color:var(--ink)!important;-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);border-radius:12px!important;padding:9px 16px!important;font-size:12.5px!important;box-shadow:0 10px 30px rgba(0,0,0,.3),0 0 0 1px var(--line)!important}#toast.on{opacity:1!important}/* 움직임 */.tabs{position:relative}.tabs .tab{position:relative;z-index:1}.tabs.k .tab.on{background:transparent!important;box-shadow:none!important}.tabs .knob{position:absolute;top:2px;bottom:2px;left:0;width:0;border-radius:6px;background:var(--card);box-shadow:0 1px 2px rgba(0,0,0,.18);z-index:0;transition:left .36s cubic-bezier(.2,.9,.3,1.12),width .36s cubic-bezier(.2,.9,.3,1.12)}.modal:target .box{animation:sheet .34s cubic-bezier(.2,.9,.3,1.12)!important}@keyframes sheet{from{opacity:0;transform:scale(.94)}to{opacity:1;transform:none}}.card.turned .badge{display:inline-block;animation:turned .6s cubic-bezier(.2,.9,.3,1.2)}@keyframes turned{0%{color:var(--busy);transform:none}45%{transform:scale(1.18)}100%{transform:none}}.card.floating{scale:1.05;background:color-mix(in srgb,#fff 4%,var(--card))!important;box-shadow:0 24px 48px rgba(0,0,0,.38),0 6px 14px rgba(0,0,0,.22),0 0 0 1px color-mix(in srgb,var(--wait) 40%,transparent)!important;transition:scale .22s cubic-bezier(.34,1.56,.64,1)!important}.land{height:0;margin-top:0;border-radius:10px;background:color-mix(in srgb,var(--wait) 9%,transparent);outline:2px dashed color-mix(in srgb,var(--wait) 50%,transparent);outline-offset:-2px;transition:height .22s cubic-bezier(.2,.8,.2,1),margin-top .22s cubic-bezier(.2,.8,.2,1)}.land.on{height:var(--h);margin-top:8px}.card.dragging{opacity:1!important;background:transparent!important;box-shadow:none!important;outline:2px dashed color-mix(in srgb,var(--ink) 22%,transparent);outline-offset:-2px}.card.dragging>*{visibility:hidden}.col.drop{box-shadow:none!important;outline:2px dashed color-mix(in srgb,var(--wait) 60%,transparent);outline-offset:-2px}#toast.on{animation:hud .3s cubic-bezier(.2,.9,.3,1.2)}@keyframes hud{from{opacity:0;transform:translate(-50%,6px) scale(.92)}to{opacity:1;transform:translate(-50%,0)}}@media (prefers-reduced-motion:reduce){.tabs .knob{transition:none}.modal:target .box,.card.turned .badge,#toast.on{animation:none!important}.card.floating{scale:1;rotate:0deg}}#sc,.col.scroll,.box.set,.modal .box>.cols,.raw .md,.raw .md pre,.raw .md .tw{scrollbar-width:auto!important;scrollbar-color:auto!important}#sc::-webkit-scrollbar,.col.scroll::-webkit-scrollbar,.box.set::-webkit-scrollbar,.modal .box>.cols::-webkit-scrollbar,.raw .md::-webkit-scrollbar,.raw .md pre::-webkit-scrollbar,.raw .md .tw::-webkit-scrollbar{width:10px}#sc::-webkit-scrollbar-track,.col.scroll::-webkit-scrollbar-track,.box.set::-webkit-scrollbar-track,.modal .box>.cols::-webkit-scrollbar-track,.raw .md::-webkit-scrollbar-track,.raw .md pre::-webkit-scrollbar-track,.raw .md .tw::-webkit-scrollbar-track{background:transparent}#sc::-webkit-scrollbar-thumb,.col.scroll::-webkit-scrollbar-thumb,.box.set::-webkit-scrollbar-thumb,.modal .box>.cols::-webkit-scrollbar-thumb,.raw .md::-webkit-scrollbar-thumb,.raw .md pre::-webkit-scrollbar-thumb,.raw .md .tw::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--ink) 22%,transparent);border-radius:5px;border:3px solid transparent;background-clip:padding-box}.col.scroll::-webkit-scrollbar-track{margin:42px 0 10px}.box.set::-webkit-scrollbar-track{margin:52px 0 12px}.find{position:relative;margin-left:8px;align-self:center}.find input{box-sizing:border-box;width:200px;height:28px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit;font-size:12px;transition:width .2s ease}.find input:focus{width:300px;outline:none;border-color:var(--wait)}.fpop{display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:30;width:360px;max-width:80vw;padding:5px;border-radius:12px;background:var(--card);border:1px solid var(--line);box-shadow:0 12px 30px rgba(0,0,0,.3)}.fpop.on{display:block}.fpop p{margin:6px 8px;font-size:12px;color:var(--ink3)}.fit{all:unset;box-sizing:border-box;display:block;width:100%;padding:7px 9px;border-radius:8px;cursor:pointer}.fit:hover,.fit:focus-visible{background:color-mix(in srgb,var(--ink) 7%,transparent)}.fit b{display:block;font-size:12.5px;color:var(--ink)}.fit em{font-style:normal;font-size:11px;font-weight:700;margin-right:6px}.fit em.wait{color:var(--wait)}.fit em.busy{color:var(--busy)}.fit small{display:block;margin-top:2px;font-size:11px;color:var(--ink3)}.card.found{outline:2px solid var(--wait);outline-offset:2px}/* 상세 창: 위·아래를 선으로 가르고 여백을 넉넉히. 오른쪽은 탭 하나 */.modal .hero{padding-bottom:22px;border-bottom:1px solid var(--line);margin-bottom:0}.modal .hero h2{margin-bottom:8px}.modal .hero .sum{line-height:1.6}.modal .acts{margin-top:14px}.modal .box:not(.set)>.cols{gap:0;padding-top:24px}.modal .cols .c1{padding-right:30px}.modal .cols .c2{padding-left:30px;border-left:1px solid var(--line)}.modal .c1>h4{display:none}.modal .flow .nc{border:0!important;background:none!important;padding:2px 0!important}.modal .flow .n{padding-bottom:16px}.modal .flow .n.done .nh span{color:var(--ink3);font-weight:500}@media (max-width:760px){.modal .cols .c1{padding-right:0}.modal .cols .c2{padding-left:0;border-left:0;border-top:1px solid var(--line);padding-top:22px;margin-top:10px}}.dbar{display:flex;flex-wrap:wrap;gap:24px;border-bottom:1px solid var(--line);margin-bottom:14px}.dtb{all:unset;cursor:pointer;padding:0 0 10px;margin-bottom:-1px;font-size:12.5px;font-weight:600;color:var(--ink3);border-bottom:2px solid transparent}.dtb:hover{color:var(--ink2)}.dtb small{font-weight:500;margin-left:3px}.dtb.on{color:var(--ink);border-bottom-color:var(--ink)}.dtb.drag{opacity:.55;cursor:grabbing}body.tabdrag{cursor:grabbing;user-select:none}.orow{cursor:pointer;border-radius:6px}.orow:hover b,.orow:focus-visible b{text-decoration:underline}.orow:focus-visible{outline:2px solid var(--ink3);outline-offset:2px}.dpane{display:none}.dpane.on{display:block}.dpane .todo li{padding:8px 2px}.rows{list-style:none;margin:0;padding:0}.rows li{display:flex;align-items:center;gap:10px;padding:10px 0;font-size:13px}.rows b{color:var(--ink);font-weight:500;flex:0 1 auto;min-width:0;max-width:72%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rows span{color:var(--ink3);flex:1 1 0;min-width:24px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px}.rows em{font-style:normal;font-size:11.5px;color:var(--ink3);white-space:nowrap}.rows .go,.rows .end{padding:2px 8px;font-size:11px;margin:0}.dot2{width:7px;height:7px;border-radius:50%;flex:none;background:var(--ink3)}.dot2.busy{background:var(--busy)}.dot2.done{background:var(--done)}.dot2.wait{background:var(--wait)}__THEME_CSS__</style></head><body><script>
 // 앱 창이면 표시하고(신호등 자리를 비운다), 창을 끌 수 있는 헤더 빈 곳을 앱에 알린다(누를 수 있는 것들의 자리)
 (function(){var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.spyhopChrome;if(!h)return;
 document.documentElement.classList.add('app');var q=0;
@@ -4121,18 +4581,26 @@ function peek(){  // 세션이 일을 끝내면 헤더 물결에서 범고래가
 function toast(t,ms){var e=document.getElementById('toast');e.textContent=t;e.className='on';clearTimeout(e._t);e._t=setTimeout(function(){e.className=''},ms||1600)}
 var endTarget=null;
 var DTAB=null,DTD=null;  // 상세 창에서 고른 탭(창을 바꾸면 처음 탭으로), 끄는 중인 탭
-function dtab(b){DTAB=b.dataset.k;dtabApply(b.closest('.box'))}
+function dtab(b){if(DTD&&DTD.moved)return;DTAB=b.dataset.k;dtabApply(b.closest('.box'))}
 function dtabApply(box){var bs=box?box.querySelectorAll('.dtb'):[];if(!bs.length)return;var k=DTAB&&box.querySelector('.dtb[data-k="'+DTAB+'"]')?DTAB:bs[0].dataset.k;
   box.querySelectorAll('.dtb,.dpane').forEach(function(e){e.classList.toggle('on',e.dataset.k===k)})}
 addEventListener('hashchange',function(){DTAB=null});
-document.addEventListener('dragstart',function(e){var b=e.target.closest&&e.target.closest('.dtb');if(!b)return;DTD=b;b.classList.add('drag');e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',b.dataset.k)});
-document.addEventListener('dragover',function(e){if(!DTD)return;var b=e.target.closest&&e.target.closest('.dtb');e.preventDefault();if(!b||b===DTD||b.parentNode!==DTD.parentNode)return;
-  var r=b.getBoundingClientRect();b.parentNode.insertBefore(DTD,e.clientX<r.left+r.width/2?b:b.nextSibling)});
-document.addEventListener('dragend',function(){if(!DTD)return;var b=DTD,wrap=b.closest('.dtabs');b.classList.remove('drag');DTD=null;
+// 탭 끌어 순서 바꾸기: 누른 채 옆으로 6px 넘게 움직이면 끌기. 놓으면 전체 순서로 한 번 저장한다(카드마다 따로 두지 않는다)
+document.addEventListener('pointerdown',function(e){var b=e.button===0&&e.target.closest&&e.target.closest('.dtb');if(!b)return;DTD={b:b,x:e.clientX,moved:false}});
+document.addEventListener('pointermove',function(e){if(!DTD)return;var b=DTD.b;if(!DTD.moved){if(Math.abs(e.clientX-DTD.x)<6)return;DTD.moved=true;b.classList.add('drag');document.body.classList.add('tabdrag')}
+  var bar=b.parentNode,sib=[].filter.call(bar.children,function(x){return x!==b});
+  for(var i=0;i<sib.length;i++){var r=sib[i].getBoundingClientRect();if(e.clientX<r.left+r.width/2){if(b.nextSibling!==sib[i])bar.insertBefore(b,sib[i]);return}}
+  if(bar.lastChild!==b)bar.appendChild(b)});
+function dtabDrop(){if(!DTD)return;var d=DTD;setTimeout(function(){if(DTD===d)DTD=null},0);if(!d.moved)return;  // 끌고 난 직후의 클릭은 탭 고르기로 치지 않는다
+  d.b.classList.remove('drag');document.body.classList.remove('tabdrag');var wrap=d.b.closest('.dtabs');
   var full=wrap.dataset.order.split(','),vis=[].map.call(wrap.querySelectorAll('.dtb'),function(x){return x.dataset.k}),i=0;  // 숨은 탭은 제자리에 두고 보이는 탭끼리만 자리를 바꾼다
   var order=full.map(function(k){return vis.indexOf(k)<0?k:vis[i++]});if(order.join()===full.join())return;
   document.querySelectorAll('.dtabs').forEach(function(w){w.dataset.order=order.join();var bar=w.querySelector('.dbar');order.forEach(function(k){var t=bar.querySelector('.dtb[data-k="'+k+'"]');if(t)bar.appendChild(t)})});
-  fetch('http://127.0.0.1:47613/config?k=__TOKEN__',{method:'POST',body:JSON.stringify({tab_order:order})}).catch(function(){})});
+  fetch('http://127.0.0.1:47613/config?k=__TOKEN__',{method:'POST',body:JSON.stringify({tab_order:order})}).catch(function(){toast('Board server is not running')})}
+document.addEventListener('pointerup',dtabDrop);document.addEventListener('pointercancel',dtabDrop);
+function openOut(e){fetch('http://127.0.0.1:47613/open?k=__TOKEN__',{method:'POST',body:JSON.stringify({h:e.dataset.h,t:e.dataset.t})})
+  .then(function(r){return r.text().then(function(x){if(!r.ok)toast(x||'Could not open it')})}).catch(function(){toast('Board server is not running')})}
+document.addEventListener('keydown',function(e){var o=e.key==='Enter'&&e.target.closest&&e.target.closest('.orow');if(o)openOut(o)});
 function askEnd(h,btn){endTarget=h;var t=btn.dataset.title||btn.closest('.box').querySelector('h2').textContent;
   document.getElementById('cft').textContent=t;document.getElementById('cfx').textContent=h.indexOf('proc_')===0?
     'Only the AI program ends; the terminal tab stays open.':'Only this pane closes; other panes in the tab stay.';document.getElementById('confirm').className='on'}
