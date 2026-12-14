@@ -2144,8 +2144,8 @@ def detail_view():
 
 
 VIEW_ICON = {  # 눌렀을 때 바뀔 모양을 보여 준다
-    'list': ('Show all in one list', '<path d="M3 4h.01M3 8h.01M3 12h.01M6 4h7M6 8h7M6 12h7"/>'),
-    'tabs': ('Show as tabs', '<path d="M2 13V6h12v7zM2 6V3.5h4.5V6M6.5 6V4.5h4V6"/>'),
+    'list': ('Expand into one list', '<path d="M5 6l3-3 3 3M5 10l3 3 3-3"/>'),
+    'tabs': ('Collapse into tabs', '<path d="M5 3l3 3 3-3M5 13l3-3 3 3"/>'),
 }
 
 
