@@ -98,7 +98,7 @@ cmux: in **Settings → Automation → Socket Control Mode**, select **Automatio
 - **Steps** on every card: `Done` · `Now` · `Next`, plus purple `Intercept` for a quick side task. When space runs out, cards shrink to progress bars (`3/4 · Review`).
 - **No progress** badge when a working session hasn't written anything for 5 minutes.
 - **Cross-check**: a pane a session starts through Orca orchestration (a Codex cross-check, a review) appears as one line under that session, and its result shows in the detail view. If that session's pane is closed, it shows as its own card.
-- **Detail view**: every step explained, the last reply, a TODO checklist, the session ID, and buttons to jump to or end the session.
+- **Detail view**: every step explained, the session ID, buttons to jump to or end the session, and tabs for Outputs (files, PRs and Slack messages the session made; click to open), the TODO checklist, Background (subagents and background commands) and the last reply. Drag a tab to reorder; the expand button stacks them in one list.
 - **Filter and sort**: All / My turn / Working tabs with counts, and a Sort menu (Newest or Longest wait). Both choices are remembered.
 - **Narrow windows**: columns wrap onto the next row (3 across in a 900px window, 1 on a phone).
 - **Settings**: summarizer, group by (Location or AI topics), 9 themes, start at login, update interval, live CPU and memory.
