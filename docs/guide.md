@@ -54,7 +54,7 @@ Open **Settings → Summarizer** and pick a `claude` or `codex` model. Transcrip
 
 ### Add OMP (Oh My Pi) sessions
 
-Start OMP once after installing Spyhop, open Spyhop, then restart your OMP sessions so they load the bundled status extension. Moving OMP sessions between Orca workspaces is not supported yet. Details are under [OMP](#omp) in Reference.
+Start OMP once after installing Spyhop, open Spyhop, then restart your OMP sessions so they load the bundled status extension. Details are under [OMP](#omp) in Reference.
 
 ### Add GitHub Copilot CLI sessions
 
