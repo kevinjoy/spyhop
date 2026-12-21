@@ -148,7 +148,7 @@ enum Board {
                       let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                       let n = j["pid"] as? Int, let pid = Int32(exactly: n), pid > 0, let start = j["start"] as? Double,
                       (j["busy"] as? NSNumber).map({ CFGetTypeID($0) == CFBooleanGetTypeID() }) == true, j["cwd"] is String, j["sid"] is String,
-                      let born = startTime(pid), abs(born - start) < 5 else { continue }
+                      let born = startTime(pid), abs(born - start) < (kind == "omp" ? 30 : 5) else { continue }  // board.py OMP_START_SLACK 와 같게
                 return true
             }
         }
