@@ -910,6 +910,9 @@ def copilot_busy(path):
 
 
 OMP_STATE_DIR = os.path.expanduser('~/.spyhop/omp')
+# 확장의 시작 시각은 런타임 기준이라 실행기·큰 실행 파일을 거치면 ps 보다 몇 초 늦다(실측 5.5초).
+# 실행 파일 이름이 omp 일 때만 넓게 보고, 이름이 다른 프로그램(일반 Bun 등)은 5초를 지킨다.
+OMP_START_SLACK = 30
 OMP_EXTENSION = r'''// Spyhop status bridge. No prompts or credentials are written.
 import { mkdirSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
@@ -917,21 +920,45 @@ import { join } from "node:path";
 export default function(pi) {
   const dir = join(homedir(), ".spyhop", "omp"), file = join(dir, process.pid + ".json");
   const start = Date.now() / 1000 - process.uptime();
-  function publish(ctx, busy) {
+  let current, agentBusy = false, handoffBusy = false;
+  function publish(ctx) {
     if (ctx.agent?.kind === "sub") return;
     try {
       mkdirSync(dir, {recursive:true});
-      writeFileSync(file + ".tmp", JSON.stringify({pid:process.pid, start, busy,
+      writeFileSync(file + ".tmp", JSON.stringify({pid:process.pid, start, busy:agentBusy || handoffBusy,
         sid:ctx.sessionManager.getSessionId(), log:ctx.sessionManager.getSessionFile(), cwd:ctx.cwd}), {mode:0o600});
       renameSync(file + ".tmp", file);
     } catch {} // 보드 연결 실패가 OMP 작업을 중단하지 않게 한다.
   }
   for (const name of ["session_start", "session_switch"])
-    pi.on(name, (_event, ctx) => publish(ctx, !ctx.isIdle()));
-  pi.on("agent_start", (_event, ctx) => publish(ctx, true));
-  pi.on("agent_end", (event, ctx) => { if (event.isTerminal !== false) publish(ctx, false); });
+    pi.on(name, (_event, ctx) => {
+      if (ctx.agent?.kind === "sub") return;
+      current = ctx;
+      handoffBusy = false;
+      agentBusy = !ctx.isIdle();
+      publish(ctx);
+    });
+  pi.on("agent_start", (_event, ctx) => {
+    if (ctx.agent?.kind === "sub") return;
+    agentBusy = true;
+    publish(ctx);
+  });
+  pi.on("agent_end", (event, ctx) => {
+    if (ctx.agent?.kind === "sub" || event.isTerminal === false) return;
+    agentBusy = false;
+    publish(ctx);
+  });
+  // 다른 확장이 모델 밖에서 일하는 동안(예: 인수인계 요약) 작업 중으로 보이게 한다.
+  pi.events?.on?.("leelee.handoff.activity", ({sessionId, busy}) => {
+    if (!current || current.sessionManager.getSessionId() !== sessionId || handoffBusy === busy) return;
+    handoffBusy = busy;
+    publish(current);
+  });
   pi.on("session_shutdown", (_event, ctx) => {
-    if (ctx.agent?.kind !== "sub") { try { rmSync(file, {force:true}); } catch {} }
+    if (ctx.agent?.kind !== "sub") {
+      current = undefined;
+      try { rmSync(file, {force:true}); } catch {}
+    }
   });
 }
 '''
@@ -1056,6 +1083,12 @@ def omp_sessions():
     return registered_sessions(OMP_STATE_DIR)
 
 
+def omp_registered(omp, pid, start, comm):
+    """등록 파일이 이 프로세스(같은 PID·비슷한 시작 시각)의 것인지"""
+    slack = OMP_START_SLACK if os.path.basename(comm) == 'omp' else 5
+    return pid in omp and abs(omp[pid]['start'] - start) < slack
+
+
 @per_file
 def gemini_header(path):
     if not (os.path.basename(path).startswith('session-') and path.endswith('.jsonl')):
@@ -1132,7 +1165,7 @@ def agent_procs():
     parent = {r[0]: r[1] for r in rows}
     omp, gemini = omp_sessions(), registered_sessions(GEMINI_STATE_DIR)
     wrappers = {pid for pid, _, _, start, comm in rows
-                if os.path.basename(comm) == 'omp' or (pid in omp and abs(omp[pid]['start'] - start) < 5)}
+                if os.path.basename(comm) == 'omp' or omp_registered(omp, pid, start, comm)}
     me = os.getpid()
 
     def under(pid, excluded):
@@ -1146,7 +1179,7 @@ def agent_procs():
     board = {me}
     for pid, ppid, tty, start, comm in rows:
         base = proc_kind(comm)
-        if pid in omp and abs(omp[pid]['start'] - start) < 5:
+        if omp_registered(omp, pid, start, comm):
             base = 'omp'
         elif pid in gemini and abs(gemini[pid]['start'] - start) < 5:
             base = 'gemini'

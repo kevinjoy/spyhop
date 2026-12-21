@@ -1,9 +1,13 @@
 {
-  "newFeatures": [
+  "newFeatures": [],
+  "fixes": [
     {
-      "title": "Antigravity CLI sessions",
-      "detail": "Open or resume an agy conversation. Spyhop finds the running terminal and shows its model, latest reply, turn status and resume command without an extra extension."
+      "title": "Slow-starting OMP sessions stay on the board",
+      "detail": "An OMP session that took more than five seconds to start, for example through a launcher script, could drop off the board. Spyhop now matches it as long as the program is named omp."
+    },
+    {
+      "title": "OMP stays Working during extension work",
+      "detail": "The bundled OMP status extension keeps a session marked Working while another extension reports activity for it, such as a handoff summary."
     }
-  ],
-  "fixes": []
+  ]
 }

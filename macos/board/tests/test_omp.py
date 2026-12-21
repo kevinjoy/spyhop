@@ -66,6 +66,16 @@ class OMPTest(unittest.TestCase):
         self.assertEqual(procs[11]['log'], str(self.log))
         self.assertTrue(procs[11]['busy'])
 
+    def test_slow_starting_omp_binary_still_matches(self):
+        # 실행기를 거친 omp 는 확장의 시작 시각이 ps 보다 몇 초 늦다(실측 5.5초).
+        self.register(11, start=105.5)
+        self.register(12, start=105.5)
+        procs = self.processes([(11, 1, 'ttys001', 100, '/Users/me/.omp/fix/omp'),
+                               (12, 1, 'ttys002', 100, 'bun')])
+        self.assertEqual(procs[11]['kind'], 'omp')
+        self.assertEqual(procs[11]['log'], str(self.log))
+        self.assertNotIn(12, procs)  # 이름이 omp 가 아니면 5초 기준 그대로
+
     def test_two_sessions_in_same_folder_keep_exact_records(self):
         second = self.root / 'second.jsonl'
         entries = copy.deepcopy(self.entries)
@@ -157,7 +167,7 @@ const fs = require('node:fs'), path = require('node:path');
 const source = CODE.replace(/^import .*;$/gm, '').replace('export default function', 'return function');
 const factory = new Function('mkdirSync','writeFileSync','renameSync','rmSync','homedir','join',source)(
   fs.mkdirSync,fs.writeFileSync,fs.renameSync,fs.rmSync,()=>HOME,path.join);
-const events = {}; factory({on:(name,fn)=>events[name]=fn});
+const events = {}, bus = {}; factory({on:(name,fn)=>events[name]=fn, events:{on:(name,fn)=>bus[name]=fn}});
 const ctx = {agent:{kind:'main'},cwd:'/qa',isIdle:()=>true,
   sessionManager:{getSessionId:()=>'one',getSessionFile:()=>'/one.jsonl'}};
 const file = path.join(HOME,'.spyhop','omp',process.pid+'.json');
@@ -174,6 +184,12 @@ events.session_switch({},ctx);
 if(JSON.parse(fs.readFileSync(file)).sid!=='two')throw Error('old session retained');
 events.agent_end({},ctx);
 if(JSON.parse(fs.readFileSync(file)).busy)throw Error('not idle');
+bus['leelee.handoff.activity']({sessionId:'two',busy:true});
+if(!JSON.parse(fs.readFileSync(file)).busy)throw Error('handoff work not busy');
+bus['leelee.handoff.activity']({sessionId:'other',busy:false});
+if(!JSON.parse(fs.readFileSync(file)).busy)throw Error('other session cleared busy');
+bus['leelee.handoff.activity']({sessionId:'two',busy:false});
+if(JSON.parse(fs.readFileSync(file)).busy)throw Error('handoff end not idle');
 events.session_shutdown({},ctx);
 if(fs.existsSync(file))throw Error('registration retained');
 '''.replace('CODE', json.dumps(B.OMP_EXTENSION)).replace('HOME', json.dumps(str(self.root)))
